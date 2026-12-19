@@ -1,6 +1,11 @@
 <p align="center">
-  <img src="./figs/logo.png" alt="text" width="400">
-  </p>
+  <img src="./figs/logo.png" alt="OpenFACADES" width="400">
+</p>
+<p align="center">
+  <a href="https://doi.org/10.1016/j.isprsjprs.2025.10.014"><img src="https://img.shields.io/badge/DOI-10.1016%2Fj.isprsjprs.2025.10.014-blue" alt="Paper DOI"></a>
+  <a href="https://github.com/seshing/OpenFACADES/stargazers"><img src="https://img.shields.io/github/stars/seshing/OpenFACADES?style=social" alt="GitHub stars"></a>
+  <a href="https://seshing.github.io/OpenFACADES-demo/"><img src="https://img.shields.io/badge/Demo-OpenFACADES-1e625b" alt="OpenFACADES demo"></a>
+</p>
 
 <!-- <p align="center">
   Tutorial preview: <a href="https://colab.research.google.com/drive/1hFKdHCBz9KJTDwCwWsMXOHH5wwOHmnyv?usp=sharing">[Google Colab]</a>
@@ -8,8 +13,6 @@
 
 # OpenFACADES
 An Open Framework for Architectural Caption and Attribute Data Enrichment via Street View Imagery
-
-📄 [Paper](https://doi.org/10.1016/j.isprsjprs.2025.10.014)
 
 ## Overview
 OpenFACADES is an open-source framework designed to enrich building profiles with objective attributes and semantic descriptors by leveraging multimodal crowdsourced data and large vision-language models. It provides tools for integrating diverse datasets, automating building facade detection, and generating detailed annotations at scale.
