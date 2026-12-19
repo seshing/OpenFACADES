@@ -3,8 +3,8 @@
 </p>
 <p align="center">
   <a href="https://doi.org/10.1016/j.isprsjprs.2025.10.014"><img src="https://img.shields.io/badge/DOI-10.1016%2Fj.isprsjprs.2025.10.014-blue" alt="Paper DOI"></a>
+  <a href="https://seshing.github.io/OpenFACADES-demo/"><img src="https://img.shields.io/badge/Demo-OpenFACADES-orange" alt="OpenFACADES demo"></a>
   <a href="https://github.com/seshing/OpenFACADES/stargazers"><img src="https://img.shields.io/github/stars/seshing/OpenFACADES?style=social" alt="GitHub stars"></a>
-  <a href="https://seshing.github.io/OpenFACADES-demo/"><img src="https://img.shields.io/badge/Demo-OpenFACADES-1e625b" alt="OpenFACADES demo"></a>
 </p>
 
 <!-- <p align="center">
