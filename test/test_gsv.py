@@ -109,7 +109,7 @@ class GSVTests(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
         footprint = self.root / 'visible.geojson'
         gpd.GeoDataFrame({'osmid':[123], 'geometry':[box(11.5682,48.14795,11.56835,48.14805)]}, crs='EPSG:4326').to_file(footprint, driver='GeoJSON')
-        def detect(aov, output, images_folder=None):
+        def detect(aov, output, images_folder=None, flat=False, model='groundingdino'):
             candidates = pd.read_csv(aov, dtype={'pid':str})
             self.assertIn('001_GSV',set(candidates.pid))
             self.assertEqual(images_folder,str(self.images))
@@ -127,8 +127,8 @@ class GSVTests(unittest.TestCase):
         pd.DataFrame([{'pid':'001_GSV','building_id':'001','compass_angle':0,
                        'left_angle_geo':350,'right_angle_geo':10,'aov_geo':20}]).to_csv(metadata,index=False)
         detector = object.__new__(GroundingDinoDetector)
-        detector.model = None
-        with patch('openfacades.detection.detector.load_image',return_value=(None,None)), patch('openfacades.detection.detector.predict',return_value=(np.array([[.5,.5,.8,.5]]),np.array([.9]),['building'])):
+        detector.model_name = 'groundingdino'
+        with patch.object(detector,'predict',return_value=([[2,45,18,135]],[.9])):
             output = self.root/'detected'
             detector.run_detection(str(metadata),str(self.images),str(output))
         results = pd.read_csv(output/'individual_building.csv',dtype={'pid':str,'building_id':str})
@@ -144,8 +144,8 @@ class GSVTests(unittest.TestCase):
         pd.DataFrame([{'pid': '001_GSV', 'building_id': '001', 'compass_angle': 0,
                        'left_angle_geo': 350, 'right_angle_geo': 10, 'aov_geo': 20}]).to_csv(metadata, index=False)
         detector = object.__new__(GroundingDinoDetector)
-        detector.model = None
-        with patch('openfacades.detection.detector.load_image', return_value=(None, None)), patch('openfacades.detection.detector.predict', return_value=(np.empty((0, 4)), np.array([]), [])):
+        detector.model_name = 'groundingdino'
+        with patch.object(detector, 'predict', return_value=([], [])):
             output = self.root / 'no_detections'
             detector.run_detection(str(metadata), str(self.images), str(output))
         self.assertTrue(pd.read_csv(output / 'building_bbox.csv').empty)
@@ -157,6 +157,7 @@ class GSVTests(unittest.TestCase):
         pd.DataFrame([{'pid':'missing','building_id':'001','compass_angle':0,
                        'left_angle_geo':350,'right_angle_geo':10,'aov_geo':20}]).to_csv(metadata,index=False)
         detector = object.__new__(GroundingDinoDetector)
+        detector.model_name = 'groundingdino'
         output = self.root/'empty'
         detector.run_detection(str(metadata),str(self.images),str(output))
         self.assertTrue(pd.read_csv(output/'individual_building.csv').empty)

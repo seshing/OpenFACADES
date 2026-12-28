@@ -28,7 +28,8 @@ def process_metadata(input_file,
     for i, chunk in enumerate(chunks):
         print(f'Processing chunk {i+1}')
         chunk_clean = chunk[selected_columns]
-        chunk_clean[['lng','lat']] = chunk_clean['computed_geometry'].apply(lambda x: pd.Series(eval(x)['coordinates']) if pd.notnull(x) else pd.Series([None, None]))
+        chunk_clean['lng'] = chunk_clean['computed_geometry'].apply(lambda x: eval(x)['coordinates'][0] if pd.notnull(x) else None)
+        chunk_clean['lat'] = chunk_clean['computed_geometry'].apply(lambda x: eval(x)['coordinates'][1] if pd.notnull(x) else None)
         chunk_clean.drop('computed_geometry', axis=1, inplace=True)
         
         # Drop rows where 'lat' or 'lng' is NaN

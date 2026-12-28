@@ -3,3 +3,8 @@ InternVL/
 data/
 .DS_Store
 .env.local
+!src/openfacades/detection/data/
+weights/
+output/
+.venv*/
+*.egg-info/

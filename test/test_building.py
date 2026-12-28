@@ -59,6 +59,10 @@ class BuildingTests(unittest.TestCase):
         with patch('requests.get',return_value=response), self.assertRaises(RuntimeError):
             query.get_target('way/123',self.root)
 
+    def test_unknown_building_has_a_clear_error(self):
+        with patch('requests.get',return_value=Mock(status_code=404)), self.assertRaisesRegex(ValueError,'no way/123'):
+            query.get_target('way/123',self.root)
+
     def test_true_30m_distance_not_bounding_box(self):
         data = self.metadata([Point(499970,5300010), Point(499969,5300010),
             Point(499971,5299971), Point(500010,5300010), Point(500000,5300010)])
@@ -187,7 +191,7 @@ class BuildingTests(unittest.TestCase):
                 run.main()
                 for function in functions.values():
                     function.assert_called_once()
-                functions['run_object_detection'].assert_called_with('aov.csv',str(self.root.resolve()/'output/02_img'))
+                functions['run_object_detection'].assert_called_with('aov.csv',str(self.root.resolve()/'output/02_img'),flat=False,model='groundingdino')
         finally:
             os.chdir(previous)
 
@@ -240,7 +244,7 @@ class BuildingTests(unittest.TestCase):
             folder=Path(directory)/'mly_svi'; folder.mkdir()
             for pid in pd.read_csv(path,dtype={'id':str}).id:
                 Image.new('RGB',(1024,512),'white').save(folder/f'{pid}.jpg')
-        def detect(path,directory,max_fov=None):
+        def detect(path,directory,max_fov=None,flat=False,model='groundingdino'):
             self.assertEqual(max_fov,135)
             rows=[]
             if not no_crops:
@@ -283,7 +287,8 @@ class BuildingTests(unittest.TestCase):
         result=pd.read_csv(first,dtype={'pid':str})
         self.assertEqual(len(result),2)
         self.assertEqual(set(result.osm_id),{'way/123'})
-        self.assertEqual(result.pid.tolist(),['000','001'])
+        self.assertEqual(set(result.pid),{'000','001'})
+        self.assertEqual({path.name for path in (self.root/'output/building_way_123/result').iterdir()},set(result.image_name))
         self.assertFalse((self.root/'output/01_data').exists())
         for path in first.parents[1].rglob('*'):
             if path.suffix in ['.csv','.json']:

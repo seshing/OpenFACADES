@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 import argparse
 
 def parse_bbox(bbox_str: str) -> list[float]:
@@ -9,6 +8,23 @@ def parse_bbox(bbox_str: str) -> list[float]:
     if len(parts) != 4:
         raise ValueError("bbox must have exactly 4 values.")
     return [float(x) for x in parts]
+
+def check_output(output_path, inputs):
+    """
+    Stop if the output folder already holds results of other inputs,
+    because finished steps are skipped and would mix the two.
+    """
+    record = os.path.join(output_path, "inputs.txt")
+    if os.path.exists(record):
+        with open(record) as file:
+            same = file.read() == str(inputs)
+    else:
+        same = not os.path.exists(os.path.join(output_path, "01_data"))
+    if not same:
+        raise ValueError(f"{output_path} holds results of other inputs, please move or delete it first.")
+    os.makedirs(output_path, exist_ok=True)
+    with open(record, "w") as file:
+        file.write(str(inputs))
 
 def download_and_merge_buildings(bbox, output_path, overwrite=False):
     """
@@ -48,32 +64,15 @@ def prepare_mly_metadata(bbox, output_path, mly_api_key):
     Generate a bounding-box GeoJSON, then download Mapillary metadata
     (pano metadata only) into 'pids_urls.csv'.
     """
-    from zensvi.download import MLYDownloader
-    from openfacades.streetview import bbox_to_geojson, process_metadata
+    from openfacades.streetview import bbox_to_geojson, process_metadata, download_mly_metadata
 
     print("=== Preparing Bounding Box GeoJSON ===")
     bbox_gdf = bbox_to_geojson(bbox)
     bbox_path = os.path.join(output_path, "bbox.geojson")
     bbox_gdf.to_file(bbox_path, driver="GeoJSON")
-    kwarg = {"image_type": "pano"}
-    
+
     print("=== Downloading MLY Metadata ===")
-    mly_downloader = MLYDownloader(mly_api_key)
-    mly_downloader.download_svi(
-        output_path,  # output directory
-        input_shp_file=os.path.join(output_path, 'bbox.geojson'),  # path to the input shapefile containing the location information
-        input_place_name="",  # name of the location to download
-        resolution=2048,  # resolution of the image
-        batch_size=1000,  # batch size for downloading images
-        start_date=None,  # start date for downloading images (YYYY-MM-DD)
-        end_date=None,  # end date for downloading images (YYYY-MM-DD)
-        metadata_only=True,  # if True, only metadata is downloaded
-        use_cache=True,  # if True, the cache is used
-        additional_fields=["camera_type", "captured_at",
-                           "computed_compass_angle", "computed_geometry",
-                           "geometry", "quality_score"],  # Additional fields to fetch from the API. Defaults to ["all"].
-        **kwarg
-    )
+    download_mly_metadata(bbox, os.path.join(output_path, "pids_urls.csv"), mly_api_key)
 
     # Clean the raw metadata
     raw_csv = os.path.join(output_path, "pids_urls.csv")
@@ -122,35 +121,23 @@ def compute_and_filter_aov(cleaned_metadata, output_path):
 
 def download_selected_images(output_path, path_pid, mly_api_key):
     """
-    Download selected panorama images (i.e., .png files) from the 'pids_urls_select.csv'.
+    Download selected panorama images from the 'pids_urls_select.csv'.
     """
-    from zensvi.download import MLYDownloader
+    from openfacades.streetview import download_mly_images
 
     print("=== Downloading Selected Panoramic Images ===")
-    mly_downloader = MLYDownloader(mly_api_key)
-    mly_downloader.download_svi(
-        output_path,
-        path_pid=Path(path_pid),    # e.g. pids_urls_select.csv
-        update_pids=False,
-        resolution=2048,
-        batch_size=500,
-        use_cache=True,
-        image_type="pano"  # from your kwarg usage
-    )
+    download_mly_images(path_pid, os.path.join(output_path, "mly_svi"))
 
 
-def run_object_detection(aov_csv_path, output_path, images_folder=None, max_fov=None):
+def run_object_detection(aov_csv_path, output_path, images_folder=None, max_fov=None, flat=False, model="groundingdino"):
     """
-    Run GroundingDINO object detection on the downloaded 360 images,
+    Run object detection on the downloaded 360 images,
     referencing the AoV CSV.
     """
     from openfacades.detection import GroundingDinoDetector
 
-    print("=== Initializing GroundingDinoDetector ===")
-    detector = GroundingDinoDetector(
-        config_path="config/GroundingDINO_SwinT_OGC.py",
-        weights_url="https://github.com/IDEA-Research/GroundingDINO/releases/download/v0.1.0-alpha/groundingdino_swint_ogc.pth"
-    )
+    print(f"=== Initializing detector ({model}) ===")
+    detector = GroundingDinoDetector(model)
 
     print("=== Running Detection ===")
     detector.run_detection(
@@ -159,11 +146,11 @@ def run_object_detection(aov_csv_path, output_path, images_folder=None, max_fov=
         output_folder=output_path,
         max_aov=130,
         min_aov=10,
-        box_threshold=0.35,
         adjust_angle=0.05,
         save_annotated_images=True,
         text_prompt="building",
-        max_fov=max_fov
+        max_fov=max_fov,
+        flat=flat
     )
     
 
@@ -174,6 +161,13 @@ def select_suitable_building_image(output_path):
     from openfacades.detection import filter_img_by_features
     import pandas as pd
     
+    df = pd.read_csv(os.path.join(output_path, 'individual_building.csv'))
+    bd_clean_path = os.path.join(output_path, 'individual_building_select.csv')
+    if df.empty:
+        print("No building images detected.")
+        df.to_csv(bd_clean_path)
+        return
+
     # Get suitable keys from feature filtering
     suitable_key = filter_img_by_features(
         os.path.join(output_path, 'individual_building'),
@@ -184,8 +178,6 @@ def select_suitable_building_image(output_path):
         min_blur=30
     )
     
-    df = pd.read_csv(os.path.join(output_path, 'individual_building.csv'))
-    bd_clean_path = os.path.join(output_path, 'individual_building_select.csv')
     df[df['image_name'].apply(lambda x: x.split('.')[0] in suitable_key)].to_csv(bd_clean_path)
     
 
@@ -203,6 +195,8 @@ def main():
     parser.add_argument("--images", help="Local GSV panorama directory")
     parser.add_argument("--metadata", help="Local GSV metadata CSV")
     parser.add_argument("--footprints", help="Optional local GSV building footprints")
+    parser.add_argument("--flat", action="store_true", help="Also save flat, front-on facade images")
+    parser.add_argument("--model", choices=["groundingdino", "owlv2", "sam3"], default="groundingdino", help="Building detection model")
 
     args = parser.parse_args()
     
@@ -210,7 +204,7 @@ def main():
         if not args.images or not args.metadata:
             parser.error("GSV requires --images and --metadata.")
         from run_local import run_local
-        run_local(args.images, args.metadata, footprints=args.footprints)
+        run_local(args.images, args.metadata, footprints=args.footprints, flat=args.flat, model=args.model)
         return
     if not args.bbox or not args.api_key:
         parser.error("Mapillary requires --bbox and --api_key.")
@@ -221,7 +215,7 @@ def main():
     output_path = os.path.join(os.getcwd(), "output")
     output_data_path = os.path.join(output_path, '01_data')
     output_img_path = os.path.join(output_path, '02_img')
-    os.makedirs(output_path, exist_ok=True)
+    check_output(output_path, [bbox, args.model])
     os.makedirs(output_data_path, exist_ok=True)
     os.makedirs(output_img_path, exist_ok=True)
 
@@ -237,8 +231,8 @@ def main():
     # === 4) Download Panoramic Images (selected) ===
     download_selected_images(output_img_path, out_select, mly_api_key)
 
-    # === 5) Run GroundingDINO Detection ===
-    run_object_detection(aov_csv_path, output_img_path)
+    # === 5) Run Building Detection ===
+    run_object_detection(aov_csv_path, output_img_path, flat=args.flat, model=args.model)
     
     # === 6) Filter Building Image by Features ===
     select_suitable_building_image(output_img_path)

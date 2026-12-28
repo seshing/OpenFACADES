@@ -1,10 +1,17 @@
-from zensvi.cv import Segmenter, ClassifierPlaces365
 import os
 import pandas as pd
 from PIL import Image
-import pandas as pd
 import cv2
 import numpy as np
+import torch
+from torchvision import transforms
+from torchvision.models import resnet18
+from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation
+from tqdm import tqdm
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+PLACES365_URL = "http://places2.csail.mit.edu/models_places365/wideresnet18_places365.pth.tar"
+PLACES365_HASH = "f00745d59b9dd703863a5db3d9e28b63688397668cf73d9bffc13f1561dcb1c6"
 
 def get_image_sizes(directory):
     data = []
@@ -70,31 +77,76 @@ def check_blur_in_directory(directory):
     
     return pd.DataFrame(results)
 
-def segmantation(building_path, output_path): 
-    dataset = "mapillary"
-    task = "semantic"
-    segmenter = Segmenter(dataset=dataset, task=task)
-    pixel_ratio_save_format = "csv"
-    csv_format = "wide" # "long" or "wide"
-    segmenter.segment(building_path,
-                    dir_summary_output = output_path,
-                    batch_size=2,
-                    save_format = pixel_ratio_save_format,
-                    csv_format = csv_format)
+def segmantation(building_path, output_path):
+    """Save the share of pixels of each class (Building, Wall, ...) as 'pixel_ratios.csv'."""
+    model_name = "facebook/mask2former-swin-large-mapillary-vistas-semantic"
+    processor = AutoImageProcessor.from_pretrained(model_name)
+    model = Mask2FormerForUniversalSegmentation.from_pretrained(model_name).to(DEVICE).eval()
+
+    data = []
+    for item in tqdm(sorted(os.listdir(building_path)), desc="Segmenting images"):
+        if not item.lower().endswith(('.png', '.jpg', '.jpeg')):
+            continue
+        img = Image.open(os.path.join(building_path, item)).convert('RGB')
+        img.thumbnail((2048, 2048))  # Make very large images smaller to save memory
+        inputs = processor(images=img, return_tensors="pt").to(DEVICE)
+        with torch.no_grad():
+            outputs = model(**inputs)
+        size = [(img.height, img.width)]
+        segmentation = processor.post_process_semantic_segmentation(outputs, target_sizes=size)[0]
+
+        row = {'filename_key': os.path.splitext(item)[0]}
+        labels, counts = np.unique(segmentation.cpu().numpy(), return_counts=True)
+        for label, count in zip(labels, counts):
+            row[model.config.id2label[int(label)]] = count / counts.sum()
+        data.append(row)
+
+    df = pd.DataFrame(data).fillna(0)
+    df.to_csv(os.path.join(output_path, 'pixel_ratios.csv'), index=False)
 
 
 def places365(building_path, output_path):
-    pixel_ratio_save_format = "csv"
-    csv_format = "wide" # "long" or "wide"
-    classifier = ClassifierPlaces365()
-    classifier.classify(
-        building_path,
-        batch_size = 32,
-        save_format = pixel_ratio_save_format,
-        csv_format = csv_format,
-        dir_summary_output=output_path
-    )
-    
+    """Classify each image as indoor or outdoor and save as 'results.csv'."""
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    weights_file = os.path.join(current_dir, "weights", "wideresnet18_places365.pth.tar")
+    if not os.path.exists(weights_file):
+        os.makedirs(os.path.dirname(weights_file), exist_ok=True)
+        # The website has no https, so the file is checked with its hash
+        torch.hub.download_url_to_file(PLACES365_URL, weights_file, hash_prefix=PLACES365_HASH)
+
+    # The Places365 model is a ResNet18 without max pooling
+    model = resnet18(num_classes=365)
+    model.maxpool = torch.nn.Identity()
+    model.avgpool = torch.nn.AvgPool2d(kernel_size=14, stride=1)
+    weights = torch.load(weights_file, map_location="cpu", weights_only=False)['state_dict']
+    model.load_state_dict({key.replace('module.', ''): value for key, value in weights.items()})
+    model = model.to(DEVICE).eval()
+
+    # In this file, each category is marked as 1 (indoor) or 2 (outdoor)
+    io_file = os.path.join(current_dir, "data", "IO_places365.txt")
+    io_labels = pd.read_csv(io_file, sep=' ', header=None)[1].to_numpy() - 1
+
+    transform = transforms.Compose([
+        transforms.PILToTensor(),
+        transforms.Resize((224, 224)),
+        transforms.ConvertImageDtype(torch.float),
+        transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
+    ])
+    data = []
+    for item in tqdm(sorted(os.listdir(building_path)), desc="Classifying images"):
+        if not item.lower().endswith(('.png', '.jpg', '.jpeg')):
+            continue
+        img = Image.open(os.path.join(building_path, item)).convert('RGB')
+        with torch.no_grad():
+            outputs = model(transform(img).unsqueeze(0).to(DEVICE))
+        # Vote with the ten most likely categories
+        top10 = outputs[0].topk(10).indices.cpu().numpy()
+        environment_type = 'indoor' if io_labels[top10].mean() < 0.5 else 'outdoor'
+        data.append({'filename_key': os.path.splitext(item)[0], 'environment_type': environment_type})
+
+    df = pd.DataFrame(data, columns=['filename_key', 'environment_type'])
+    df.to_csv(os.path.join(output_path, 'results.csv'), index=False)
+
 
 def filter_img_by_features(building_path, output_path, min_file_size=20000, min_building_ratio=0.15, max_wall_ratio=0.3, min_blur=30):
     """
