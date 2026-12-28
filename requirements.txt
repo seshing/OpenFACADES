@@ -1,4 +1,12 @@
-zensvi>=1.1.0
-overturemaps 
 geopandas >= 1.0.1
-fiona
+mapbox-vector-tile >= 2
+matplotlib
+opencv-python
+osmnx >= 2
+overturemaps >= 2.1.2
+requests
+scipy
+torch
+torchvision
+tqdm
+transformers >= 5

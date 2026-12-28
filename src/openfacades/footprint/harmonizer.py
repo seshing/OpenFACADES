@@ -1,7 +1,6 @@
 import pandas as pd
 import geopandas as gpd
 import numpy as np
-import fiona
 from shapely.geometry import Polygon
 import warnings
 warnings.filterwarnings("ignore")
@@ -156,7 +155,8 @@ def preprocess_external_building_attributes(gdf_buildings):
     gdf_copy = gdf_buildings.copy()
     if 'is_underground' in gdf_copy.columns:
         # Filter out is_underground == True
-        gdf_copy = gdf_copy[gdf_copy['is_underground'] == False]
+        gdf_copy = gdf_copy[gdf_copy['is_underground'].fillna(False) == False]
+        gdf_copy = gdf_copy.drop(columns='is_underground')
         removed_count = len(gdf_buildings) - len(gdf_copy)
         print(f"Removed {removed_count} underground buildings (external).")
     return gdf_copy
@@ -208,7 +208,7 @@ def merge_external_to_osm_footprints(osm_buildings, external_buildings):
     overlapping_buildings = osm_buildings.overlay(external_buildings, how='intersection')
     overlapping_buildings['overlap_area'] = overlapping_buildings.geometry.area
     overlapping_buildings['overlap_proportion'] = round(
-        overlapping_buildings['overlap_area'] / overlapping_buildings['geometry'].area * 100, 3
+        overlapping_buildings['overlap_area'] / overlapping_buildings['area_1'] * 100, 3
     )
 
     # Identify footprints with high overlap

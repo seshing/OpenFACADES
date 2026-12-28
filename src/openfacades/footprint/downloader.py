@@ -93,7 +93,7 @@ class BuildingDataDownloader:
         gdf = gdf[gdf.geometry.apply(lambda x: x.intersects(boundary_gdf.unary_union))]
         
         selected_columns = ['id', 'class', 'age', 'num_floors', 
-                            'facade_material', 'geometry']
+                            'facade_material', 'is_underground', 'geometry']
         gdf_clean = gdf[[col for col in selected_columns if col in gdf.columns]].copy()
         gdf_clean = gdf_clean.rename(columns=col_names)
         gdf_clean = gdf_clean.set_crs("EPSG:4326")
@@ -106,7 +106,7 @@ class BuildingDataDownloader:
         print("Retrieving data from Overture...")
         gdf = core.geodataframe("building", bbox=bbox)
         selected_columns = ['id', 'class', 'age', 'num_floors', 
-                            'facade_material', 'geometry']
+                            'facade_material', 'is_underground', 'geometry']
         gdf_clean = gdf[[col for col in selected_columns if col in gdf.columns]].copy()
         gdf_clean = gdf_clean.rename(columns=col_names)
         gdf_clean = gdf_clean.set_crs("EPSG:4326")

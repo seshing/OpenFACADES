@@ -4,12 +4,12 @@ import math
 from pathlib import Path
 
 
-def run_local(images, metadata, output="output", footprints=None, source="gsv"):
+def run_local(images, metadata, output="output", footprints=None, source="gsv", flat=False, model="groundingdino"):
     import geopandas as gpd
     import pandas as pd
     from shapely.geometry import box
     from openfacades.streetview import geo_aov_calculator
-    from run import download_and_merge_buildings, run_object_detection, select_suitable_building_image
+    from run import check_output, download_and_merge_buildings, run_object_detection, select_suitable_building_image
 
     if source not in ("gsv", "baidu"):
         raise ValueError("Source must be gsv or baidu.")
@@ -33,6 +33,7 @@ def run_local(images, metadata, output="output", footprints=None, source="gsv"):
         data["degree"] = (data["degree"] - 90) % 360
 
     output = Path(output)
+    check_output(output, [source, str(images), str(metadata), str(footprints), model])
     data_dir = output / "01_data"
     img_dir = output / "02_img"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -68,7 +69,7 @@ def run_local(images, metadata, output="output", footprints=None, source="gsv"):
     if pd.read_csv(aov_path).empty:
         print("No visible buildings found for these metadata points.")
         return
-    run_object_detection(str(aov_path), str(img_dir), images_folder=str(images))
+    run_object_detection(str(aov_path), str(img_dir), images_folder=str(images), flat=flat, model=model)
     if pd.read_csv(img_dir / "individual_building.csv").empty:
         print("No building images detected.")
         return
@@ -81,8 +82,10 @@ def main():
     parser.add_argument("--images", required=True, help="Directory containing <pid>.jpg/.jpeg/.png panoramas")
     parser.add_argument("--metadata", required=True, help="CSV containing pid, lat, lng, heading (radians)")
     parser.add_argument("--footprints", help="Optional local building footprints; otherwise download OSM + Overture")
+    parser.add_argument("--flat", action="store_true", help="Also save flat, front-on facade images")
+    parser.add_argument("--model", choices=["groundingdino", "owlv2", "sam3"], default="groundingdino", help="Building detection model")
     args = parser.parse_args()
-    run_local(args.images, args.metadata, footprints=args.footprints, source=args.source)
+    run_local(args.images, args.metadata, footprints=args.footprints, source=args.source, flat=args.flat, model=args.model)
 
 
 if __name__ == "__main__":

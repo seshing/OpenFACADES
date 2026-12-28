@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 import geopandas as gpd
@@ -18,6 +19,13 @@ from openfacades.streetview import geo_aov_calculator
 
 RESULT_COLUMNS = ['image_name', 'pid', 'building_id', 'osm_id', 'lat', 'lng',
                   'view_angle', 'visible_sides', 'frontality', 'aov_geo', 'distance']
+
+# Shown when a building has no result
+NO_RESULT = {
+    'no_panoramas': 'Mapillary has no panoramas within 30 m of this building.',
+    'no_visible_views': 'There are panoramas nearby, but none of them has a clear view of this building.',
+    'no_detections': 'The building was not detected in the panoramas, it may be hidden by trees or cars.',
+    'no_quality_views': 'The building was found, but all images are too blurry or show too little of it.'}
 
 
 def normalize_id(building_id):
@@ -38,13 +46,18 @@ def get_target(building_id, data_dir):
     response = requests.get(
         f'https://api.openstreetmap.org/api/0.6/{kind}/{number}/full',
         headers={'User-Agent': 'OpenFACADES building search'}, timeout=60)
+    if response.status_code in (404, 410):
+        raise ValueError(f'OpenStreetMap has no {building_id}, please check the building ID.')
     response.raise_for_status()
     xml_path = Path(data_dir) / 'target.osm'
     xml_path.write_bytes(response.content)
-    buildings = ox.features_from_xml(xml_path, tags={'building': True})
+    try:
+        buildings = ox.features_from_xml(xml_path, tags={'building': True})
+    except ValueError:
+        raise ValueError(f'{building_id} is not a building in OpenStreetMap.')
     matches = buildings.loc[buildings.index.isin([(kind, int(number))])]
     if matches.empty or str(matches.iloc[0].get('building', '')).lower() in ('', 'no', 'nan'):
-        raise ValueError('OSM object is not a building with a polygon footprint.')
+        raise ValueError(f'{building_id} is not a building in OpenStreetMap.')
     geometry = matches.geometry.iloc[0]
     if geometry.geom_type not in ('Polygon', 'MultiPolygon') or geometry.is_empty or not geometry.is_valid:
         raise ValueError('OSM building has no valid polygon footprint.')
@@ -118,14 +131,19 @@ def select_views(data, limit, final=False):
     return pd.DataFrame(chosen, columns=data.columns).reset_index(drop=True)
 
 
-def run_building(building_id, mly_api_key, max_images=5):
+def run_building(building_id, mly_api_key, max_images=5, flat=False, model='groundingdino'):
     building_id = normalize_id(building_id)
     if not isinstance(max_images, int) or isinstance(max_images, bool) or not 1 <= max_images <= 20:
         raise ValueError('max_images must be between 1 and 20 (the panorama download limit).')
     if not mly_api_key:
-        raise ValueError('Set the local MAPILLARY_API_KEY environment variable first.')
+        raise ValueError("No Mapillary API key, please run: export MAPILLARY_API_KEY='YOUR_MAPILLARY_API_KEY'")
     base = Path('output') / ('building_' + building_id.replace('/', '_'))
     base.mkdir(parents=True, exist_ok=True)
+    # The final images are copied here, without those of an earlier run
+    result_dir = base / 'result'
+    result_dir.mkdir(exist_ok=True)
+    for old_image in result_dir.glob('pid_*.png'):
+        old_image.unlink()
     # Fresh run directories prevent stale AoV, detections or classifiers being reused.
     output = Path(tempfile.mkdtemp(prefix='run_', dir=base))
     data_dir, img_dir = output / '01_data', output / '02_img'
@@ -143,7 +161,10 @@ def run_building(building_id, mly_api_key, max_images=5):
         summary = {'osm_id': building_id, 'status': status, 'selected_images': len(result),
                    'max_images': max_images, 'download_limit': 20}
         (output / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-        print(f'{status}: {len(result)} image(s). Results: {result_path}')
+        if status in NO_RESULT:
+            print(f'No images: {NO_RESULT[status]}')
+        else:
+            print(f'{status}: {len(result)} image(s). Results: {result_dir}')
         return result_path
 
     stage = 'target'
@@ -187,7 +208,7 @@ def run_building(building_id, mly_api_key, max_images=5):
         candidates = candidates[available].copy()
         candidates.to_csv(aov_path, index=False)
         stage = 'detection'
-        run_object_detection(str(aov_path), str(img_dir), max_fov=135)
+        run_object_detection(str(aov_path), str(img_dir), max_fov=135, flat=flat, model=model)
         crops = pd.read_csv(img_dir / 'individual_building.csv', dtype={'pid': str, 'building_id': str})
         crops = crops[crops.building_id == target_id]
         if crops.empty:
@@ -209,6 +230,8 @@ def run_building(building_id, mly_api_key, max_images=5):
         result['osm_id'] = building_id
         result = result.drop(columns=[column for column in result if column.startswith('Unnamed:')])
         result.to_csv(result_path, index=False)
+        for name in result.image_name:
+            shutil.copy(img_dir / ('flat_building' if flat else 'individual_building') / name, result_dir)
         return finish('complete')
     except Exception as error:
         # Do not record request exceptions: a third-party error may contain a token URL.
@@ -222,12 +245,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--building-id', required=True, help='OSM way/123, relation/123 or a numeric way ID')
     parser.add_argument('--max-images', type=int, default=5, help='Maximum returned images (1–20; default 5)')
+    parser.add_argument('--flat', action='store_true', help='Also save flat, front-on facade images')
+    parser.add_argument('--model', choices=['groundingdino', 'owlv2', 'sam3'], default='groundingdino', help='Building detection model')
     args = parser.parse_args()
     try:
-        run_building(args.building_id, os.environ.get('MAPILLARY_API_KEY'), args.max_images)
+        run_building(args.building_id, os.environ.get('MAPILLARY_API_KEY'), args.max_images, args.flat, args.model)
+    except (ValueError, RuntimeError) as error:
+        parser.exit(1, f'Building search failed: {error}\n')
     except Exception as error:
         # Keep third-party request URLs, including potential tokens, out of CLI logs.
-        parser.exit(1, f'Building search failed ({type(error).__name__}). Check local configuration and services.\n')
+        parser.exit(1, f'Building search failed ({type(error).__name__}). Check the internet connection.\n')
 
 
 if __name__ == '__main__':

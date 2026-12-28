@@ -39,7 +39,14 @@ OpenFACADES is an open-source framework designed to enrich building profiles wit
   <em>retrieving building image</em>
 </p>
 
-3. **Establishing dataset and multimodal models**: apply state-of-the-art multimodal large language models to annotate building images with multiple attributes, including building type, surface material, number of floors, and building age, and provide detailed descriptive captions.
+3. **Flattening building facades**: remove the perspective distortion of each building image, so the facade looks as if it was photographed from the front, with straight walls, windows and floors.
+<p align="center"> 
+  <img src="./figs/flat_example.jpg" alt="flat facades" width="100%">
+  <br>
+  <em>building images and their flat facades (images: Mapillary, CC BY-SA 4.0)</em>
+</p>
+
+4. **Establishing dataset and multimodal models**: apply state-of-the-art multimodal large language models to annotate building images with multiple attributes, including building type, surface material, number of floors, and building age, and provide detailed descriptive captions.
 <p align="center"> 
   <img src="./figs/labeling.gif" alt="vlm" width="700">
   <br>
@@ -62,13 +69,12 @@ To install OpenFACADES, follow these steps:
   git clone https://github.com/seshing/OpenFACADES.git
   ```
 
-2. Install the package and required dependencies:
+2. Install the package and required dependencies (Python 3.11 or 3.12):
   ```bash
-  conda create -n openfacades
+  conda create -n openfacades python=3.12
   conda activate openfacades
   
   pip install -e OpenFACADES/.
-  pip install -r OpenFACADES/requirements.txt
   ```
 *Note:* The package used `pytorch` and `torchvision`, you may need to install them separately. Please refer to the [official website](https://pytorch.org/get-started/locally/) for installation instructions.
 
@@ -118,20 +124,60 @@ python OpenFACADES/run_local.py --source baidu --images OpenFACADES/test/baidu/i
 
 ### Find views of one OSM building
 
-Set `MAPILLARY_API_KEY` locally, then search by building ID:
+Set your Mapillary API key, then search by building ID (add `--flat` for flat, front-on images):
 
 ```bash
-python OpenFACADES/run_building.py --building-id way/123
+export MAPILLARY_API_KEY='YOUR_MAPILLARY_API_KEY'
+python OpenFACADES/run_building.py --building-id way/123543864 --flat
+```
+
+Or in Python:
+
+```python
+from run_building import run_building
+
+if __name__ == "__main__":
+    run_building("way/123543864", "YOUR_MAPILLARY_API_KEY", flat=True)
 ```
 
 Returns up to 5 quality-filtered views, prioritising different sides, with a maximum
 135° field of view. Numeric IDs default to OSM ways; `relation/123` is also supported.
-Results are saved to `output/building_way_123/run_*/`, with selected images listed in
-`02_img/individual_building_select.csv`.
+The selected images are saved to `output/building_way_123543864/result/`. All other files of each run
+are in `run_*/` next to it, with the selected images listed in `02_img/individual_building_select.csv`.
+If a building has no result, the reason is printed, e.g. no panoramas within 30 m.
+
+### Choose a detection model
+
+Add `--model` to any of the commands above to change the model that detects the buildings:
+
+| `--model` | Download | GPU memory | Note |
+|---|---|---|---|
+| `groundingdino` (default) | 0.7 GB | 2 GB | Fastest |
+| `owlv2` | 1.8 GB | 2 GB | Separates neighbouring buildings better |
+| `sam3` | 3.4 GB | 4 GB | Best at separating neighbouring buildings, needs access |
+
+The models are downloaded the first time. For SAM 3, first request access on
+[Hugging Face](https://huggingface.co/facebook/sam3), then run `hf auth login`.
+
+### Flat facade images
+
+Add `--flat` to any of the commands above to also save each detected building as a flat,
+front-on image, with the same image name. For example:
+
+```bash
+python OpenFACADES/run_local.py --source gsv --images OpenFACADES/test/gsv/images \
+  --metadata OpenFACADES/test/gsv/metadata.csv \
+  --footprints OpenFACADES/test/gsv/footprint.geojson --flat
+```
+
+The wall direction and the camera tilt are found from the straight lines in the panorama, no extra
+model is needed. Each image shows one wall, so other sides of the building remain slanted. Results are less
+reliable for curved facades, or walls hidden by trees.
 
 **Output paths:**  <br />
 building footprint: ```output/01_data/footprint.geojson```;  <br />
 detected building images: ```output/02_img/individual_building```;  <br />
+flat, front-on facades (only with ```--flat```): ```output/02_img/flat_building```;  <br />
 building image ids after filtering: ```output/02_img/individual_building_select.csv```.
 
 ## Model Training
@@ -173,4 +219,4 @@ Liang, X., Xie, J., Zhao, T., Stouffs, R., and Biljecki, F. (2025). OpenFACADES:
 ```
 
 ## Acknowledgement
-We acknowledge the contributors of OpenStreetMap, Mapillary and other platforms for providing valuable open data resources and code that support street-level imagery research and applications. This project is also built with reference to the code of the following projects: [InternVL](https://github.com/OpenGVLab/InternVL), [ZenSVI](https://github.com/koito19960406/ZenSVI), [GroundingDINO](https://github.com/IDEA-Research/GroundingDINO) and [Equirec2Perspec](https://github.com/fuenwang/Equirec2Perspec). Thanks for their awesome work!
+We acknowledge the contributors of OpenStreetMap, Mapillary and other platforms for providing valuable open data resources and code that support street-level imagery research and applications. This project is also built with reference to the code of the following projects: [InternVL](https://github.com/OpenGVLab/InternVL), [ZenSVI](https://github.com/koito19960406/ZenSVI), [GroundingDINO](https://github.com/IDEA-Research/GroundingDINO), [OWLv2](https://github.com/google-research/scenic/tree/main/scenic/projects/owl_vit), [SAM 3](https://github.com/facebookresearch/sam3) and [Equirec2Perspec](https://github.com/fuenwang/Equirec2Perspec). Thanks for their awesome work!

@@ -1,72 +1,74 @@
 import os
 import cv2
 import csv
-import io
 import math
 import warnings
 import random
-import urllib.request
 
+import torch
 import pandas as pd
 from PIL import Image
 from tqdm import tqdm
 
-# GroundingDINO
-from groundingdino.util.inference import load_model, load_image, predict
+from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor, Sam3Model, Sam3Processor
 from .pano2pers import save_bounding_boxes_as_images, _find_image_file
 
 # Suppress unhelpful warnings
 warnings.filterwarnings('ignore', category=UserWarning)
 warnings.filterwarnings('ignore', category=FutureWarning)
 
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+# Model name: (Hugging Face name, score to find a building, lower score to separate it from its neighbours)
+MODELS = {
+    "groundingdino": ("IDEA-Research/grounding-dino-tiny", 0.35, 0.25),
+    "owlv2": ("google/owlv2-large-patch14-ensemble", 0.2, 0.1),
+    "sam3": ("facebook/sam3", 0.5, 0.3)
+}
+
 class GroundingDinoDetector:
     """
-    A class to handle loading GroundingDINO model, downloading weights (if needed),
+    A class to handle loading GroundingDINO (or OWLv2, SAM 3) from Hugging Face,
     and detecting bounding boxes on images based on textual prompts.
     """
 
-    def __init__(
-        self,
-        config_path: str = "config/GroundingDINO_SwinT_OGC.py",
-        weights_url: str = "https://github.com/IDEA-Research/GroundingDINO/releases/download/v0.1.0-alpha/groundingdino_swint_ogc.pth",
-        weights_dir: str = "weights",
-        weights_file: str = "groundingdino_swint_ogc.pth"
-    ):
+    def __init__(self, model: str = "groundingdino", config_path=None, weights_url=None):
         """
-        Initialize the detector, ensuring weights are downloaded
-        and the model is loaded.
+        Load the model, it is downloaded the first time.
 
         Args:
-            config_path (str): Path to the GroundingDINO config.py file.
-            weights_url (str): URL to download model weights if they don't exist locally.
-            weights_dir (str, optional): Local directory to store downloaded weights. Defaults to "weights".
-            weights_file (str, optional): Name of the weights file. Defaults to "groundingdino_swint_ogc.pth".
+            model (str): "groundingdino", "owlv2" or "sam3". Defaults to "groundingdino".
+            config_path, weights_url: Not used anymore, kept for existing code.
         """
-        self.current_dir = os.path.dirname(os.path.abspath(__file__))
-        self.config_path = os.path.join(self.current_dir, config_path)
-        self.weights_dir = os.path.join(self.current_dir, weights_dir)
-        self.weights_file = os.path.join(self.weights_dir, weights_file)
-        self.weights_url = weights_url
-
-        # Ensure weights are downloaded
-        self._download_weights()
-
-        # Load the model
-        self.model = load_model(
-            self.config_path,
-            self.weights_file
-        )
-
-    def _download_weights(self):
-        """Download GroundingDINO weights if they don't exist locally."""
-        if not os.path.exists(self.weights_file):
-            os.makedirs(self.weights_dir, exist_ok=True)
-            print("Downloading GroundingDINO weights...")
-            urllib.request.urlretrieve(self.weights_url, self.weights_file)
-            print(f"Weights downloaded to {self.weights_file}")
+        self.model_name = model
+        name = MODELS[model][0]
+        if model == "sam3":
+            try:
+                self.processor = Sam3Processor.from_pretrained(name)
+                self.model = Sam3Model.from_pretrained(name).to(DEVICE).eval()
+            except OSError:
+                raise RuntimeError("SAM 3 could not be loaded. Request access at https://huggingface.co/facebook/sam3, "
+                                   "then run: hf auth login")
         else:
-            # print("Weights file already exists.")
-            pass
+            self.processor = AutoProcessor.from_pretrained(name)
+            self.model = AutoModelForZeroShotObjectDetection.from_pretrained(name).to(DEVICE).eval()
+
+    def predict(self, image, text_prompt, box_threshold, text_threshold):
+        """Return the boxes [x1, y1, x2, y2] in pixels and their scores."""
+        text = text_prompt if self.model_name == "sam3" else [[text_prompt]]
+        inputs = self.processor(images=image, text=text, return_tensors="pt").to(DEVICE)
+        with torch.no_grad():
+            outputs = self.model(**inputs)
+        size = [(image.height, image.width)]
+        if self.model_name == "sam3":
+            results = self.processor.post_process_object_detection(outputs, threshold=box_threshold, target_sizes=size)[0]
+        elif self.model_name == "owlv2":
+            results = self.processor.post_process_grounded_object_detection(
+                outputs, threshold=box_threshold, target_sizes=size)[0]
+        else:
+            results = self.processor.post_process_grounded_object_detection(
+                outputs, threshold=box_threshold, text_threshold=text_threshold, target_sizes=size)[0]
+        return results["boxes"].tolist(), results["scores"].tolist()
 
     @staticmethod
     def generate_random_color():
@@ -74,41 +76,34 @@ class GroundingDinoDetector:
         return [random.randint(0, 255) for _ in range(3)]
 
     @staticmethod
-    def filter_boxes_based_on_conditions(results, cropped_image):
+    def filter_boxes_based_on_conditions(boxes, logits, crop_width, margin, box_threshold):
         """
-        Filter boxes to keep the one that contains the center of cropped_image
-        and has the highest confidence if multiple boxes exist.
+        Find the box that contains the center of the crop with the highest confidence.
+        It may include neighbours, so take the box inside it that is closest to the
+        building on the map, which spans from margin to crop_width - margin.
 
-        Returns: (filtered_boxes, filtered_logits)
+        Returns: (box, logit), or None if no building is found
         """
-        img_width = cropped_image.shape[1]
-        img_height = cropped_image.shape[0]
-        central_x = img_width / 2
-
-        results['boxes'] = [
-            [
-                (box[0] - 0.5 * box[2]) * img_width,
-                (box[1] - 0.5 * box[3]) * img_height,
-                (box[0] + 0.5 * box[2]) * img_width,
-                (box[1] + 0.5 * box[3]) * img_height
-            ]
-            for box in results['boxes']
+        central_x = crop_width / 2
+        found = [
+            i for i, box in enumerate(boxes)
+            if logits[i] >= box_threshold and box[0] <= central_x <= box[2]
         ]
+        if not found:
+            return None
+        left, _, right, _ = boxes[max(found, key=lambda i: logits[i])]
 
-        keep_indices = [
-            i for i, box in enumerate(results['boxes'])
-            if box[0] <= central_x <= box[2]
+        def map_overlap(i):
+            x1, _, x2, _ = boxes[i]
+            shared = min(x2, crop_width - margin) - max(x1, margin)
+            return shared / (x2 - x1 + crop_width - 2 * margin - shared)
+
+        inside = [
+            i for i, (x1, _, x2, _) in enumerate(boxes)
+            if x2 - x1 <= right - left and min(x2, right) - max(x1, left) >= 0.9 * (x2 - x1)
         ]
-
-        if len(keep_indices) >= 2:
-            filtered_logits = [results['logits'][i] for i in keep_indices]
-            max_logit_index = filtered_logits.index(max(filtered_logits))
-            keep_indices = [keep_indices[max_logit_index]]
-
-        filtered_boxes = [results['boxes'][i] for i in keep_indices]
-        filtered_logits = [results['logits'][i] for i in keep_indices]
-
-        return filtered_boxes, filtered_logits
+        best = max(inside, key=map_overlap)
+        return boxes[best], logits[best]
 
     def run_detection(
         self,
@@ -117,16 +112,17 @@ class GroundingDinoDetector:
         output_folder: str,
         max_aov=130, 
         min_aov=10,
-        box_threshold: float = 0.35,
+        box_threshold: float = None,
         adjust_angle: float = 0.0,
         text_threshold: float = 0.3,
         save_annotated_images: bool = True,
         text_prompt: str = "building",
-        max_fov=None
+        max_fov=None,
+        flat=False
     ):
         """
         Main method to detect buildings (or any text prompt) in images using
-        bounding boxes from GroundingDINO, filtered by AoV geometry from CSV.
+        bounding boxes from the model, filtered by AoV geometry from CSV.
 
         Args:
             geo_aov_csv (str): Path to CSV containing fields:
@@ -135,14 +131,18 @@ class GroundingDinoDetector:
             output_folder (str): Folder to save results (annotated images, CSV).
             max_aov (int, optional): Maximum angle of view to filter. Default=130
             min_aov (int, optional): Minimum angle of view to filter. Default=10
-            box_threshold (float, optional): Box threshold for GroundingDINO. Default=0.35
+            box_threshold (float, optional): Box threshold to find a building. Default=None (the one in MODELS)
             adjust_angle (float, optional): Extra fraction of image width to expand crop. Default=0.0
             save_annotated_images (bool, optional): Whether to save annotated images. Default=True
             text_prompt (str, optional): Detection prompt text. Default="building"
+            flat (bool, optional): Whether to also save flat, front-on facades. Default=False
 
         Returns:
             None. Saves 'detected_buildings.csv' and annotated images (if opted).
         """
+
+        _, default_threshold, low_threshold = MODELS[self.model_name]
+        box_threshold = box_threshold or default_threshold
 
         # Load the CSV with AoV geometry
         geo_aov = pd.read_csv(geo_aov_csv, dtype={"pid": str, "building_id": str})
@@ -189,6 +189,8 @@ class GroundingDinoDetector:
                 print(f"No image found for PID: {pid}")
                 continue
 
+            # Draw on a copy, so the next building is detected on a clean image
+            annotated_img = img.copy()
             img_geo_aov = geo_aov[geo_aov['pid'] == pid]
 
             for _, row in img_geo_aov.iterrows():
@@ -218,59 +220,37 @@ class GroundingDinoDetector:
                     ])
                 else:
                     cropped_image = img[:, x_left:x_right]
-                pil_image = Image.fromarray(cropped_image)
-
-                # Convert to in-memory bytes for GroundingDINO
-                image_io = io.BytesIO()
-                pil_image.save(image_io, format='PNG')
-                image_io.seek(0)
-                _, gdi_image = load_image(image_io)
+                pil_image = Image.fromarray(cv2.cvtColor(cropped_image, cv2.COLOR_BGR2RGB))
 
                 # Predict boxes
                 
                 try:
-                    boxes, logits, phrases = predict(
-                        model=self.model,
-                        image=gdi_image,
-                        caption=text_prompt,
-                        box_threshold=box_threshold,
-                        text_threshold=text_threshold
-                    )
+                    boxes, logits = self.predict(
+                        pil_image, text_prompt, min(low_threshold, box_threshold), text_threshold)
                 except Exception as e:
                     print(f"Error processing image {img_path} and building id {building_id}: {e}")
                     continue
 
-                results = {
-                    'boxes': boxes.tolist(),
-                    'logits': logits.tolist(),
-                    'phrases': phrases
-                }
-
                 # Filter boxes
-                filtered_boxes, filtered_logits = self.filter_boxes_based_on_conditions(results, cropped_image)
-                if not filtered_boxes:
+                result = self.filter_boxes_based_on_conditions(
+                    boxes, logits, crop_width, adjust_angle * img_width, box_threshold)
+                if result is None:
                     continue
 
-                # Take the highest-confidence box
-                x1, y1, x2, y2 = map(int, [
-                    filtered_boxes[0][0] + x_left,
-                    filtered_boxes[0][1],
-                    filtered_boxes[0][2] + x_left,
-                    filtered_boxes[0][3]
-                ])
-                conf = float(filtered_logits[0])
+                box, conf = result
+                x1, y1, x2, y2 = map(int, [box[0] + x_left, box[1], box[2] + x_left, box[3]])
 
                 # Draw a seam-crossing box on both sides of the panorama.
                 if x1 >= img_width:
                     x1 -= img_width
                     x2 -= img_width
                 if x2 > img_width:
-                    cv2.rectangle(img, (x1, y1), (img_width - 1, y2), color, 2)
-                    cv2.rectangle(img, (0, y1), (x2 - img_width, y2), color, 2)
+                    cv2.rectangle(annotated_img, (x1, y1), (img_width - 1, y2), color, 2)
+                    cv2.rectangle(annotated_img, (0, y1), (x2 - img_width, y2), color, 2)
                 else:
-                    cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
+                    cv2.rectangle(annotated_img, (x1, y1), (x2, y2), color, 2)
                 text = f"ID: {building_id}, Conf: {conf:.2f}"
-                cv2.putText(img, text, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+                cv2.putText(annotated_img, text, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
                 # Convert to normalized coords
                 cx = ((x1 + x2) / 2) % img_width
@@ -301,11 +281,11 @@ class GroundingDinoDetector:
                     os.makedirs(annotated_dir, exist_ok=True)
                 
                 save_path = os.path.join(annotated_dir, f"{pid}.png")
-                cv2.imwrite(save_path, img)
+                cv2.imwrite(save_path, annotated_img)
                 
         save_bounding_boxes_as_images(file_path, 
                                       images_folder,
-                                      output_folder, max_fov=max_fov)
+                                      output_folder, max_fov=max_fov, flat=flat)
 
         print(f"Processing complete. Results saved in {output_folder}.")
 
